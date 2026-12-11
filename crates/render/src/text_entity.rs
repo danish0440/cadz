@@ -1,0 +1,202 @@
+use super::{Bounds2, Builder, Color, Ctx, Drawing, Ink, Rgb, ink};
+
+/// The text style of an entity (Standard defaults when missing).
+pub(crate) fn text_style(d: &Drawing, name: &str) -> cadz_doc::TextStyle {
+    d.text_style(name).cloned().unwrap_or_default()
+}
+
+/// The font a text style draws with: its font file (TrueType, or an SHX font found by name),
+/// its big font and its vertical flag.
+pub fn style_font(ts: &cadz_doc::TextStyle) -> cadz_fonts::TextFont {
+    cadz_fonts::TextFont::resolve_style(&ts.font, &ts.big_font, ts.vertical)
+}
+
+/// Shape a TEXT / ATTRIB / ATTDEF with its style's font and generation flags, at the height it is
+/// drawn at ([`Drawing::text_height`]: a text stored without a height takes its style's or the
+/// drawing's text size).
+pub fn place_text_entity(d: &Drawing, t: &cadz_doc::Text, value: &str) -> (cadz_fonts::Shaped, Bounds2) {
+    let (font, mut params) = text_params(d, t);
+    params.height = d.text_height(t);
+    cadz_fonts::place(&font, value, &params)
+}
+
+/// The dimensions used to display a two-point TEXT, ATTRIB or ATTDEF, for file writers.
+pub fn fitted_text_entity(d: &Drawing, t: &cadz_doc::Text, value: &str) -> cadz_doc::Text {
+    let (font, params) = text_params(d, t);
+    let fitted = cadz_fonts::fit_params(&font, value, &params);
+    cadz_doc::Text { height: fitted.height, rotation: fitted.rotation, width_factor: fitted.width_factor, ..t.clone() }
+}
+
+fn text_params(d: &Drawing, t: &cadz_doc::Text) -> (cadz_fonts::TextFont, cadz_fonts::TextParams) {
+    let ts = text_style(d, &t.style);
+    let font = style_font(&ts);
+    let (h, v) = align(t.halign, t.valign);
+    let p = cadz_fonts::TextParams {
+        insert: t.insert.xy(),
+        align_pt: t.align_pt.map(|p| p.xy()),
+        height: t.height,
+        rotation: t.rotation,
+        width_factor: t.width_factor,
+        oblique: t.oblique,
+        h,
+        v,
+        backwards: t.backwards,
+        upside_down: t.upside_down,
+    };
+    (font, p)
+}
+
+/// Lay out an MTEXT with its style's font, at the height it is laid out at
+/// ([`Drawing::mtext_height`]).
+pub fn layout_mtext_entity(d: &Drawing, t: &cadz_doc::MText) -> cadz_fonts::MTextLayout {
+    let ts = text_style(d, &t.style);
+    let params = cadz_fonts::MTextParams {
+        insert: t.insert.xy(),
+        height: d.mtext_height(t),
+        width: t.width,
+        attach: t.attach,
+        rotation: t.rotation,
+        line_spacing: t.line_spacing,
+        line_spacing_exact: t.line_spacing_exact,
+        font: style_font(&ts),
+        width_factor: ts.width_factor,
+        oblique: ts.oblique,
+        columns: t.columns.as_ref().map(|c| cadz_fonts::MTextColumnSpec {
+            dynamic: c.kind == cadz_doc::MTextColumnType::Dynamic,
+            count: usize::from(c.count.max(1)),
+            gutter: c.gutter,
+            height: c.height,
+            heights: if c.kind == cadz_doc::MTextColumnType::Dynamic && !c.auto_height { c.heights.clone() } else { Vec::new() },
+            reversed: c.flow_reversed,
+        }),
+    };
+    cadz_fonts::layout_mtext_with(&t.contents, &params)
+}
+
+fn mtext_color(c: Option<cadz_fonts::MTextColor>, rgb: Ink) -> Ink {
+    match c {
+        Some(cadz_fonts::MTextColor::Aci(i)) => {
+            u8::try_from(i).ok().filter(|i| *i > 0).map(|i| ink(Color::Index(i), Color::Index(7), Color::Index(7))).unwrap_or(rgb)
+        }
+        Some(cadz_fonts::MTextColor::Rgb(v)) => {
+            Ink { rgb: Rgb(((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8), aci7: false, aci: 0 }
+        }
+        None => rgb,
+    }
+}
+
+pub(crate) fn mtext(b: &mut Builder, ctx: &Ctx, layer: &str, t: &cadz_doc::MText, rgb: Ink, lw: f32) {
+    let l = layout_mtext_entity(ctx.d, t);
+    let layer_name = if layer == "0" { ctx.block_layer.as_deref().unwrap_or("0") } else { layer };
+    let layer_color = ctx.layer_color(layer_name).unwrap_or(Color::Index(7));
+    if b.opts.fill
+        && let Some(bg) = &t.background
+        && (bg.mask & 0x03) != 0
+        && let tris = mtext_bg_tris(ctx.d, t, &l, bg.scale)
+        && !tris.is_empty()
+    {
+        let n = b.list.prims.len();
+        let use_mask = (bg.mask & 2) != 0 || bg.color.is_none();
+        let fill_ink = match bg.color {
+            Some(c) if !use_mask => ink(c, layer_color, ctx.block_color),
+            _ => Ink { rgb: Rgb(255, 255, 255), aci7: false, aci: 0 },
+        };
+        b.tris(ctx, fill_ink, &tris);
+        if use_mask && let Some(p) = b.list.prims.get_mut(n) {
+            p.kind = super::Kind::Mask;
+        }
+    }
+    for p in &l.pieces {
+        b.shaped(ctx, mtext_color(p.color, rgb), lw, &p.shaped);
+    }
+}
+
+/// The background's triangles: two per column, each column's box grown by its own text and the
+/// border offset, so the gutters between columns stay unmasked.
+fn mtext_bg_tris(d: &Drawing, t: &cadz_doc::MText, l: &cadz_fonts::MTextLayout, scale: f64) -> Vec<cadz_geom::Vec2> {
+    let rot = if t.rotation.is_finite() { t.rotation } else { 0.0 };
+    let u_owned;
+    let u = if rot == 0.0 {
+        l
+    } else {
+        u_owned = layout_mtext_entity(d, &cadz_doc::MText { rotation: 0.0, background: None, ..t.clone() });
+        &u_owned
+    };
+    let mut boxes = u.column_bounds.clone();
+    // Each point grows the column nearest to it across: the last one starting at or left of it,
+    // or the next one when that is closer.
+    let mut starts: Vec<(f64, usize)> = boxes.iter().map(|c| c.min.x).zip(0..).collect();
+    starts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for stroke in &u.strokes {
+        // The column of the stroke's point before this one. A stroke that goes on into another
+        // column (text too wide for its own) crosses the gutter: the column it comes from grows
+        // to its far end too, so the whole of it is behind that column's quad.
+        let mut from: Option<usize> = None;
+        for q in stroke {
+            if !q.is_finite() {
+                from = None;
+                continue;
+            }
+            let k = starts.partition_point(|(x, _)| *x <= q.x);
+            let next = starts.get(k).map(|&(x, i)| (x - q.x, i));
+            let prev = k.checked_sub(1).and_then(|k| starts.get(k)).map(|&(_, i)| (boxes.get(i).map_or(0.0, |c| q.x - c.max.x), i));
+            let nearest = match (prev, next) {
+                (Some((past, i)), Some((short, j))) => {
+                    if short < past {
+                        j
+                    } else {
+                        i
+                    }
+                }
+                (Some((_, i)), None) | (None, Some((_, i))) => i,
+                (None, None) => break,
+            };
+            for column in [Some(nearest), from.filter(|i| *i != nearest)].into_iter().flatten() {
+                if let Some(c) = boxes.get_mut(column) {
+                    c.add(*q);
+                }
+            }
+            from = Some(nearest);
+        }
+    }
+    // The border is a factor of the height the text is laid out at, not of the stored one (a text
+    // stored without a height is laid out at its style's or the drawing's text size).
+    let gap = (scale - 1.0).clamp(0.0, 4.0) * d.mtext_height(t);
+    let at = t.insert.xy();
+    let (x, y) = (cadz_geom::Vec2::from_angle(rot), cadz_geom::Vec2::from_angle(rot).perp());
+    let turn = |p: cadz_geom::Vec2| at + x * (p.x - at.x) + y * (p.y - at.y);
+    let mut tris = Vec::with_capacity(boxes.len() * 6);
+    for bounds in boxes {
+        if !(bounds.width().is_finite() && bounds.height().is_finite()) || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+            continue;
+        }
+        let (lo, hi) = (bounds.min - cadz_geom::Vec2::new(gap, gap), bounds.max + cadz_geom::Vec2::new(gap, gap));
+        let [p0, p1, p2, p3] = [lo, cadz_geom::Vec2::new(hi.x, lo.y), hi, cadz_geom::Vec2::new(lo.x, hi.y)].map(turn);
+        tris.extend([p0, p1, p2, p0, p2, p3]);
+    }
+    tris
+}
+
+/// A TEXT's justification as the fonts' alignment (used where text is placed outside a build).
+pub fn text_align(h: cadz_doc::HAlign, v: cadz_doc::VAlign) -> (cadz_fonts::Align, cadz_fonts::VAlign) {
+    align(h, v)
+}
+
+fn align(h: cadz_doc::HAlign, v: cadz_doc::VAlign) -> (cadz_fonts::Align, cadz_fonts::VAlign) {
+    use cadz_fonts::{Align as A, VAlign as V};
+    let ha = match h {
+        cadz_doc::HAlign::Left => A::Left,
+        cadz_doc::HAlign::Center => A::Center,
+        cadz_doc::HAlign::Right => A::Right,
+        cadz_doc::HAlign::Aligned => A::Aligned,
+        cadz_doc::HAlign::Middle => A::Middle,
+        cadz_doc::HAlign::Fit => A::Fit,
+    };
+    let va = match v {
+        cadz_doc::VAlign::Baseline => V::Baseline,
+        cadz_doc::VAlign::Bottom => V::Bottom,
+        cadz_doc::VAlign::Middle => V::Middle,
+        cadz_doc::VAlign::Top => V::Top,
+    };
+    (ha, va)
+}
