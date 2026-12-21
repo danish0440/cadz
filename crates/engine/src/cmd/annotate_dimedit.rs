@@ -5,8 +5,11 @@ use cadz_doc::{DimBreak, DimKind, Dimension, EntityKind, Handle, Inspection, Jog
 use cadz_geom::{Segment, Vec2};
 use serde_json::{Value, json};
 
-use super::machines::{SelOutcome, SelectPhase};
-use super::*;
+use super::super::helpers::v3;
+use super::super::machines::{SelOutcome, SelectPhase};
+use super::super::{CommandSpec, bad, bool_or, point_param, point_req, size_param, str_param, targets};
+use super::{DimText, add_dim, circle_at, dim, dims_of, radial_of};
+
 use crate::{Accept, Input, Interactive, Prompt, Result, Session, Step};
 
 /// Most objects DIMBREAK Auto looks at, and most breaks it adds to one dimension.
@@ -26,7 +29,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
         CommandSpec::new("dimjogged", "Jogged", run_jogged)
             .menu(&["Dimension", "Jogged"])
             .alias(&["djo", "jog"])
-            .params("{handle (arc or circle), centerOverride: [x,y], at: [x,y] (dimension line location), jog?: [x,y], text?}")
+            .params("{handle (arc, circle or polyline), point?: [x,y], centerOverride: [x,y], at: [x,y] (dimension line location), jog?: [x,y], text?}")
             .interactive(|_| Ok(Box::new(JoggedM::default()))),
         CommandSpec::new("dimjogline", "Jogged Linear", run_jogline)
             .menu(&["Dimension", "Jogged Linear"])
@@ -280,7 +283,7 @@ fn jogged_kind(s: &Session, c: Vec2, r: f64, center: Vec2, at: Vec2, jog: Option
     }
     let tip = c + dir * r;
     let jog = jog.unwrap_or_else(|| center.mid(tip));
-    let mut k = dim(s, DimKind::Radius, c, Vec2::ZERO, Vec2::ZERO, tip, Vec2::ZERO, text);
+    let mut k = dim(s, DimKind::Radius, c, Vec2::ZERO, Vec2::ZERO, tip, text);
     if let EntityKind::Dimension(dm) = &mut k {
         dm.marks.jogged = Some(JoggedRadius { center: v3(center), jog: v3(jog) });
         if at.dist(c) > r + 1e-9 {
@@ -293,7 +296,7 @@ fn jogged_kind(s: &Session, c: Vec2, r: f64, center: Vec2, at: Vec2, jog: Option
 
 fn run_jogged(s: &mut Session, p: &Value) -> Result<Value> {
     let h = targets(s, p)?.first().copied().ok_or_else(|| bad("dimjogged", "`handle` of an arc or circle is required"))?;
-    let (c, r) = circle_of(s, h).ok_or_else(|| bad("dimjogged", "object is not a circle or arc"))?;
+    let (c, r) = radial_of(s, h, point_param(p, "point")).ok_or_else(|| bad("dimjogged", "object is not a circle or arc"))?;
     let center = point_req("dimjogged", p, "centerOverride")?;
     let at = point_req("dimjogged", p, "at")?;
     let k = jogged_kind(s, c, r, center, at, point_param(p, "jog"), str_param(p, "text").unwrap_or(""))
@@ -329,7 +332,7 @@ impl Interactive for JoggedM {
             return Ok(Step::Continue);
         }
         match (self.circle, self.center, self.at, i) {
-            (None, _, _, Input::Point(p)) => match pick_at(s, p).and_then(|h| circle_of(s, h)) {
+            (None, _, _, Input::Point(p)) => match circle_at(s, p) {
                 Some(t) => self.circle = Some(t),
                 None => s.echo("Object selected is not a circle or arc."),
             },
