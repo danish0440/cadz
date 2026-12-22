@@ -12,6 +12,9 @@ workspace = true
 cadz-geom = { workspace = true }
 cadz-color = { workspace = true }
 cadz-doc = { workspace = true }
+craft-image-codecs = { workspace = true }
+craft-metafile = { workspace = true }
+kurbo = { workspace = true }
 cadz-fonts = { workspace = true }
 tiny-skia = { workspace = true }
 lyon_tessellation = { workspace = true }
@@ -21,4 +24,5 @@ lyon_tessellation = { workspace = true }
 rayon = { workspace = true }
 
 [dev-dependencies]
+cadz-doc = { workspace = true, features = ["tag-probe"] }
 serde_json = { workspace = true }
