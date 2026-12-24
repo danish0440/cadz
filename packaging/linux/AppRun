@@ -1,0 +1,23 @@
+#!/bin/sh
+# AppImage entry point for CadZ: launches the app with its arguments.
+#
+# `CadZ.AppImage cli <args>` runs the bundled headless cadz-cli with <args>
+# (e.g. `cli mcp`) instead of the app.
+
+set -u
+
+APPDIR="${APPDIR:-$(dirname "$(readlink -f "$0")")}"
+
+# The CLI is headless and its stdout may be a protocol stream (`cli mcp`): straight to
+# the binary.
+if [ "${1:-}" = cli ]; then
+  shift
+  cli="$APPDIR/usr/bin/cadz-cli"
+  if [ ! -x "$cli" ]; then
+    echo "cadz: this AppImage was built without cadz-cli" >&2
+    exit 127
+  fi
+  exec "$cli" "$@"
+fi
+
+exec "$APPDIR/usr/bin/cadz" "$@"
